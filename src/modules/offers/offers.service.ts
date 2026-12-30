@@ -90,7 +90,7 @@ export async function createOffer(customerId: string, input: { productId: string
 
 type ListRow = {
   id: string; productId: string; productName: string; productSlug: string; variantKey: string | null; variantLabel: string | null;
-  quantity: number; listPrice: unknown; offerPrice: unknown; sellerCounterPrice: unknown; buyerCounterPrice: unknown; agreedPrice: unknown;
+  quantity: number; deliveryFee: unknown; listPrice: unknown; offerPrice: unknown; sellerCounterPrice: unknown; buyerCounterPrice: unknown; agreedPrice: unknown;
   status: OfferStatus; orderId: string | null; orderPaymentStatus: string | null; expiresAt: Date; createdAt: Date;
 };
 
@@ -98,7 +98,7 @@ const num = (value: unknown) => (value === null || value === undefined ? null : 
 
 async function listWhere(column: "customer_id" | "vendor_id", value: string) {
   const rows = await prisma.$queryRawUnsafe<ListRow[]>(
-    `SELECT po.id, po.product_id AS "productId", p.name AS "productName", p.slug AS "productSlug",
+    `SELECT po.id, po.product_id AS "productId", p.name AS "productName", p.slug AS "productSlug", p."deliveryFee" AS "deliveryFee",
        po.variant_key AS "variantKey", po.variant_label AS "variantLabel", po.quantity,
        po.list_price AS "listPrice", po.offer_price AS "offerPrice", po.seller_counter_price AS "sellerCounterPrice",
        po.buyer_counter_price AS "buyerCounterPrice", po.agreed_price AS "agreedPrice", po.status,
@@ -111,7 +111,7 @@ async function listWhere(column: "customer_id" | "vendor_id", value: string) {
   );
   return rows.map(({ orderId, orderPaymentStatus, ...row }) => ({
     ...row,
-    listPrice: Number(row.listPrice), offerPrice: Number(row.offerPrice), sellerCounterPrice: num(row.sellerCounterPrice),
+    deliveryFee: num(row.deliveryFee), listPrice: Number(row.listPrice), offerPrice: Number(row.offerPrice), sellerCounterPrice: num(row.sellerCounterPrice),
     buyerCounterPrice: num(row.buyerCounterPrice), agreedPrice: num(row.agreedPrice),
     state: offerState({ status: row.status, expiresAt: new Date(row.expiresAt), orderId, orderPaymentStatus }),
   }));
