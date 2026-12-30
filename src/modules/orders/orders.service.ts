@@ -18,6 +18,7 @@ import { resolveCheckoutUnitPrice } from "./variant-pricing";
 import { getHours, hasConfiguredHours } from "@/modules/store-hours/store-hours.service";
 import { isWithinConfiguredHours } from "@/modules/foods/foods-hours";
 import { classifyPaystackStatus } from "@/lib/paystack-status";
+import { loadOfferForCheckout, claimOffer, saveOfferCheckoutUrl, releaseOffer, type CheckoutOffer } from "@/modules/offers/offers.checkout";
 import type { CheckoutInput } from "./orders.validators";
 import type { Prisma, OrderStatus, Product } from "@prisma/client";
 
@@ -26,6 +27,19 @@ async function generateOrderNumber(): Promise<string> { const year = new Date().
 async function createOrderSplitCode(order: { orderNumber: string; totalAmount: unknown; vendorOrders: Array<{ vendorId: string; vendorEarnings: unknown }> }): Promise<string | undefined> { if (!order.vendorOrders.length) return undefined; const vendorIds = order.vendorOrders.map((item) => item.vendorId); const vendors = await prisma.vendorProfile.findMany({ where: { id: { in: vendorIds } }, select: { id: true, storeName: true, paystackSubaccountCode: true } }); const byVendorId = new Map(vendors.map((vendor) => [vendor.id, vendor])); const missing = order.vendorOrders.find((item) => !byVendorId.get(item.vendorId)?.paystackSubaccountCode); if (missing) { const vendor = byVendorId.get(missing.vendorId); logger.warn("Skipping Paystack split because a vendor payout account is not configured", { orderNumber: order.orderNumber, vendor: vendor?.storeName ?? missing.vendorId }); return undefined; } const totalKobo = Math.round(Number(order.totalAmount) * 100); if (!Number.isFinite(totalKobo) || totalKobo <= 0) return undefined; const shares = order.vendorOrders.map((item) => ({ subaccount: byVendorId.get(item.vendorId)!.paystackSubaccountCode!, share: Math.max(0, Math.round(Number(item.vendorEarnings) * 100)) })).filter((item) => item.share > 0); if (!shares.length) return undefined; const requestedShareTotal = shares.reduce((sum, item) => sum + item.share, 0); if (requestedShareTotal > totalKobo) { const scale = totalKobo / requestedShareTotal; for (const item of shares) item.share = Math.floor(item.share * scale); } const finalShares = shares.filter((item) => item.share > 0); if (!finalShares.length) return undefined; try { return await createTransactionSplit({ name: `TTFL ${order.orderNumber}`, type: "flat", bearerType: "account", subaccounts: finalShares }); } catch (error) { logger.warn("Paystack split creation failed; continuing checkout without split", { orderNumber: order.orderNumber, error }); return undefined; } }
 
 export async function checkout(customerId: string, customerEmail: string, input: CheckoutInput) {
+  // An accepted price offer is paid on its own, at exactly the agreed item price: no coupon, reward
+  // points or flash deal on top. Product, quantity and variation come from the stored offer.
+  let offer: CheckoutOffer | undefined;
+  if (input.offerId) {
+    if (input.couponCode || input.rewardPoints) throw AppError.badRequest("Coupons and reward points cannot be added to a negotiated price", "OFFER_NO_DISCOUNTS");
+    const loaded = await loadOfferForCheckout(input.offerId, customerId);
+    if (loaded.resume) {
+      const existing = await prisma.order.findUniqueOrThrow({ where: { id: loaded.resume.orderId }, include: { vendorOrders: { include: { items: true } } } });
+      return { order: existing, checkoutUrl: loaded.resume.checkoutUrl };
+    }
+    offer = loaded.offer;
+    input = { ...input, items: [{ productId: offer.productId, quantity: offer.quantity, ...(offer.variantKey ? { variantKey: offer.variantKey } : {}) }] };
+  }
   const productIds = input.items.map((item) => item.productId);
   const products: Product[] = await prisma.product.findMany({ where: { id: { in: productIds }, deletedAt: null } });
   const byId = new Map(products.map((product) => [product.id, product]));
@@ -77,7 +91,7 @@ export async function checkout(customerId: string, customerEmail: string, input:
     }
   }
 
-  const deals = await getCheckoutDeals(productIds);
+  const deals = offer ? new Map<string, never>() : await getCheckoutDeals(productIds);
   const groups = new Map<string, { items: { product: Product; quantity: number; unitPrice: number; variantKey?: string; variantLabel?: string; variantOptions?: Record<string, string> }[] }>();
 
   for (const line of input.items) {
@@ -89,7 +103,7 @@ export async function checkout(customerId: string, customerEmail: string, input:
     if (product.stock < line.quantity) throw AppError.badRequest(`Not enough stock for "${product.name}"`, "INSUFFICIENT_STOCK");
     if (deal && deal.quantityCap !== null && deal.soldCount + deal.reservedCount + line.quantity > deal.quantityCap) throw AppError.badRequest(`The Flash Deal for "${product.name}" has reached its remaining quantity`, "FLASH_DEAL_CAP_REACHED");
 
-    const resolved = resolveCheckoutUnitPrice(product, line.variantKey, deal?.salePrice);
+    const resolved = resolveCheckoutUnitPrice(product, line.variantKey, offer ? offer.agreedPrice : deal?.salePrice);
     if (line.variantKey && !resolved.variant) throw AppError.badRequest(`The selected variation for "${product.name}" is no longer available`, "VARIANT_UNAVAILABLE");
     if (resolved.unitPrice === null || !Number.isFinite(resolved.unitPrice) || resolved.unitPrice < 0) throw AppError.badRequest(`The price for "${product.name}" is invalid`, "INVALID_PRODUCT_PRICE");
 
@@ -162,11 +176,12 @@ export async function checkout(customerId: string, customerEmail: string, input:
   const paymentReference = `ttfl_${orderNumber}_${Date.now()}`;
   const order = await prisma.order.create({ data: { orderNumber, customerId, totalAmount, subtotalAmount, discountAmount: discountAmount + rewardPoints + shippingDiscountAmount, deliveryAmount, couponCode, paymentReference, deliveryName: input.delivery.name, deliveryPhone: input.delivery.phone, deliveryLine1: input.delivery.line1, deliveryLine2: input.delivery.line2, deliveryCity: input.delivery.city, deliveryState: input.delivery.state, deliveryPostcode: input.delivery.digitalPostcode, deliveryCountry: input.delivery.country, deliveryLatitude: input.delivery.latitude, deliveryLongitude: input.delivery.longitude, vendorOrders: { create: vendorOrderData } }, include: { vendorOrders: { include: { items: true } } } });
   if(input.affiliateCode&&input.affiliateSessionId){try{const attribution=await resolveCheckoutAttribution(input.affiliateCode,input.affiliateSessionId,customerId);if(attribution)await attachOrder(order.id,attribution.id,attribution.commissionRate);}catch(error){logger.warn("Affiliate attribution could not be attached during checkout",{orderId:order.id,error});}}
-  try { await prisma.$transaction(async (tx) => { await reserveForOrder(tx, order.id, order.vendorOrders.flatMap((vendorOrder) => vendorOrder.items.map((item) => ({ productId: item.productId, quantity: item.quantity })))); }); if(rewardPoints>0) await reservePointsForOrder(customerId,order.id,rewardPoints); } catch (error) { await releaseForOrder(order.id, "RELEASED"); await releaseReservedPoints(order.id); throw error; }
+  try { await prisma.$transaction(async (tx) => { if (offer) await claimOffer(tx, offer, order.id); else await reserveForOrder(tx, order.id, order.vendorOrders.flatMap((vendorOrder) => vendorOrder.items.map((item) => ({ productId: item.productId, quantity: item.quantity })))); }); if(rewardPoints>0) await reservePointsForOrder(customerId,order.id,rewardPoints); } catch (error) { await releaseForOrder(order.id, "RELEASED"); await releaseReservedPoints(order.id); throw error; }
   if (couponId) await recordRedemption(couponId, customerId, order.id, discountAmount + shippingDiscountAmount);
   const splitCode = await createOrderSplitCode(order);
   let paystack;
-  try { paystack = await initializeTransaction({ email: customerEmail, amountNaira: totalAmount, reference: paymentReference, callbackUrl: `${env.appUrl}/orders/${order.orderNumber}/confirm`, metadata: { orderId: order.id, orderNumber: order.orderNumber, ...(input.adCampaignId ? { adCampaignId: input.adCampaignId } : {}) }, splitCode }); } catch (error) { await releaseForOrder(order.id, "RELEASED"); await releaseReservedPoints(order.id); throw error; }
+  try { paystack = await initializeTransaction({ email: customerEmail, amountNaira: totalAmount, reference: paymentReference, callbackUrl: `${env.appUrl}/orders/${order.orderNumber}/confirm`, metadata: { orderId: order.id, orderNumber: order.orderNumber, ...(input.adCampaignId ? { adCampaignId: input.adCampaignId } : {}) }, splitCode }); } catch (error) { if (offer) await releaseOffer(offer.id, order.id); await releaseForOrder(order.id, "RELEASED"); await releaseReservedPoints(order.id); throw error; }
+  if (offer) await saveOfferCheckoutUrl(offer.id, order.id, paystack.authorization_url);
   if (input.adCampaignId) void recordConversionEvent(input.adCampaignId, "PURCHASE", { stage: "CHECKOUT_START", orderId: order.id }).catch(() => undefined);
   void createNotification(customerId,{title:"Order placed",body:`Order ${order.orderNumber} is ready for payment.`,type:"ORDER",url:`/orders/${order.orderNumber}`}).catch(()=>undefined);
   return { order, checkoutUrl: paystack.authorization_url };
@@ -194,7 +209,7 @@ export async function verifyAndFinalizePayment(reference: string) {
     await tx.vendorOrder.updateMany({ where: { orderId: order.id }, data: { status: "PROCESSING" } });
     for (const vendorOrder of order.vendorOrders) for (const item of vendorOrder.items) { const updated = await tx.product.updateMany({ where: { id: item.productId, stock: { gte: item.quantity } }, data: { stock: { decrement: item.quantity } } }); if (updated.count !== 1) throw AppError.badRequest(`Not enough stock for "${item.productName}"`, "INSUFFICIENT_STOCK"); }
     await consumeForOrder(tx, order.id);
-    for (const item of order.vendorOrders.flatMap((vendorOrder) => vendorOrder.items)) await tx.$executeRawUnsafe(`UPDATE flash_deals fd SET sold_count=(SELECT COALESCE(SUM(oi.quantity),0)::int FROM order_items oi JOIN vendor_orders vo ON vo.id=oi.vendor_order_id JOIN orders o ON o.id=vo.order_id WHERE oi."productId"=fd.product_id AND o.payment_status='PAID') WHERE fd.product_id=$1 AND fd.active=true`, item.productId);
+    for (const item of order.vendorOrders.flatMap((vendorOrder) => vendorOrder.items)) await tx.$executeRawUnsafe(`UPDATE flash_deals fd SET sold_count=(SELECT COALESCE(SUM(oi.quantity),0)::int FROM order_items oi JOIN vendor_orders vo ON vo.id=oi.vendor_order_id JOIN orders o ON o.id=vo.order_id WHERE oi."productId"=fd.product_id AND COALESCE(to_jsonb(o)->>'paymentStatus',to_jsonb(o)->>'payment_status')='PAID') WHERE fd.product_id=$1 AND fd.active=true`, item.productId);
   });
   if (alreadyFinalized) return prisma.order.findUniqueOrThrow({ where: { id: order.id }, include: { vendorOrders: { include: { items: true } } } });
   const metadata = (verification as any)?.metadata;
